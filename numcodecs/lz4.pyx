@@ -5,13 +5,13 @@
 # cython: language_level=3
 
 
-from libc.stdint cimport uint8_t, uint32_t
+from libc.stdint cimport uint8_t
+from libc.string cimport memset
 
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize
 from cpython.memoryview cimport PyMemoryView_GET_BUFFER
 
 from .compat_ext cimport PyBytes_RESIZE, ensure_continguous_memoryview
-from ._utils cimport store_le32, load_le32
 
 from .compat import ensure_contiguous_ndarray
 from .abc import Codec
@@ -21,18 +21,52 @@ cdef extern from "lz4.h":
 
     const char* LZ4_versionString() nogil
 
-    int LZ4_compress_fast(const char* source,
-                          char* dest,
-                          int sourceSize,
-                          int maxDestSize,
-                          int acceleration) nogil
 
-    int LZ4_decompress_safe(const char* source,
-                            char* dest,
-                            int compressedSize,
-                            int maxDecompressedSize) nogil
+cdef extern from "lz4frame.h":
 
-    int LZ4_compressBound(int inputSize) nogil
+    ctypedef size_t LZ4F_errorCode_t
+
+    unsigned LZ4F_isError(LZ4F_errorCode_t code) nogil
+    const char* LZ4F_getErrorName(LZ4F_errorCode_t code) nogil
+
+    ctypedef struct LZ4F_frameInfo_t:
+        int blockSizeID
+        int blockMode
+        int contentChecksumFlag
+        int frameType
+        unsigned long long contentSize
+        unsigned dictID
+        int blockChecksumFlag
+
+    ctypedef struct LZ4F_preferences_t:
+        LZ4F_frameInfo_t frameInfo
+        int compressionLevel
+        unsigned autoFlush
+        unsigned favorDecSpeed
+        unsigned reserved[3]
+
+    ctypedef struct LZ4F_dctx:
+        pass
+
+    int LZ4F_VERSION
+
+    size_t LZ4F_compressFrameBound(size_t srcSize,
+                                    const LZ4F_preferences_t* preferencesPtr) nogil
+    size_t LZ4F_compressFrame(void* dstBuffer, size_t dstCapacity,
+                               const void* srcBuffer, size_t srcSize,
+                               const LZ4F_preferences_t* preferencesPtr) nogil
+
+    LZ4F_errorCode_t LZ4F_createDecompressionContext(LZ4F_dctx** dctxPtr,
+                                                      unsigned version) nogil
+    LZ4F_errorCode_t LZ4F_freeDecompressionContext(LZ4F_dctx* dctx) nogil
+    size_t LZ4F_getFrameInfo(LZ4F_dctx* dctx,
+                              LZ4F_frameInfo_t* frameInfoPtr,
+                              const void* srcBuffer,
+                              size_t* srcSizePtr) nogil
+    size_t LZ4F_decompress(LZ4F_dctx* dctx,
+                            void* dstBuffer, size_t* dstSizePtr,
+                            const void* srcBuffer, size_t* srcSizePtr,
+                            const void* dOptPtr) nogil
 
 
 VERSION_STRING = LZ4_versionString()
@@ -56,23 +90,19 @@ def compress(source, int acceleration=DEFAULT_ACCELERATION):
     Returns
     -------
     dest : bytes
-        Compressed data.
-
-    Notes
-    -----
-    The compressed output includes a 4-byte header storing the original size of the decompressed
-    data as a little-endian 32-bit integer.
+        Compressed data in LZ4 frame format, compatible with other LZ4 implementations.
 
     """
 
     cdef:
         memoryview source_mv
         const Py_buffer* source_pb
-        const char* source_ptr
+        const void* source_ptr
+        size_t source_size
         bytes dest
         char* dest_ptr
-        char* dest_start
-        int source_size, dest_size, compressed_size
+        size_t dest_capacity, compressed_size
+        LZ4F_preferences_t prefs
 
     # check level
     if acceleration <= 0:
@@ -81,34 +111,38 @@ def compress(source, int acceleration=DEFAULT_ACCELERATION):
     # setup source buffer
     source_mv = ensure_continguous_memoryview(source)
     source_pb = PyMemoryView_GET_BUFFER(source_mv)
-
-    # extract metadata
-    source_ptr = <const char*>source_pb.buf
+    source_ptr = source_pb.buf
     source_size = source_pb.len
 
     try:
 
+        # setup LZ4 frame preferences
+        memset(&prefs, 0, sizeof(LZ4F_preferences_t))
+        # Convert acceleration to compressionLevel:
+        # acceleration=1 -> compressionLevel=0 (default fast mode)
+        # acceleration=N>1 -> compressionLevel=1-N (fast acceleration mode)
+        prefs.compressionLevel = 1 - acceleration
+        # Store content size in frame header for compatibility with other implementations
+        prefs.frameInfo.contentSize = source_size
+
         # setup destination
-        dest_size = LZ4_compressBound(source_size)
-        dest = PyBytes_FromStringAndSize(NULL, dest_size + sizeof(uint32_t))
+        dest_capacity = LZ4F_compressFrameBound(source_size, &prefs)
+        dest = PyBytes_FromStringAndSize(NULL, dest_capacity)
         dest_ptr = PyBytes_AS_STRING(dest)
-        store_le32(<uint8_t*>dest_ptr, source_size)
-        dest_start = dest_ptr + sizeof(uint32_t)
 
         # perform compression
         with nogil:
-            compressed_size = LZ4_compress_fast(source_ptr, dest_start, source_size, dest_size,
-                                                acceleration)
+            compressed_size = LZ4F_compressFrame(dest_ptr, dest_capacity,
+                                                  source_ptr, source_size, &prefs)
 
     finally:
         pass
 
     # check compression was successful
-    if compressed_size <= 0:
-        raise RuntimeError('LZ4 compression error: %s' % compressed_size)
+    if LZ4F_isError(compressed_size):
+        raise RuntimeError('LZ4 compression error: %s' % LZ4F_getErrorName(compressed_size))
 
     # resize after compression
-    compressed_size += sizeof(uint32_t)
     PyBytes_RESIZE(dest, compressed_size)
 
     return dest
@@ -120,7 +154,7 @@ def decompress(source, dest=None):
     Parameters
     ----------
     source : bytes-like
-        Compressed data. Can be any object supporting the buffer protocol.
+        Compressed data in LZ4 frame format. Can be any object supporting the buffer protocol.
     dest : array-like, optional
         Object to decompress into.
 
@@ -133,62 +167,82 @@ def decompress(source, dest=None):
     cdef:
         memoryview source_mv
         const Py_buffer* source_pb
-        const char* source_ptr
-        const char* source_start
+        const uint8_t* source_ptr
+        size_t source_size
+        LZ4F_dctx* dctx
+        LZ4F_frameInfo_t frame_info
+        LZ4F_errorCode_t err
+        size_t header_size, dest_size
+        size_t src_remaining, dst_written, src_pos, dst_pos
+        uint8_t* dest_ptr
         memoryview dest_mv
         Py_buffer* dest_pb
-        char* dest_ptr
-        int source_size, dest_size, decompressed_size
+        object result
 
     # setup source buffer
     source_mv = ensure_continguous_memoryview(source)
     source_pb = PyMemoryView_GET_BUFFER(source_mv)
-
-    # extract source metadata
-    source_ptr = <const char*>source_pb.buf
+    source_ptr = <const uint8_t*>source_pb.buf
     source_size = source_pb.len
+
+    # create decompression context
+    err = LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION)
+    if LZ4F_isError(err):
+        raise RuntimeError('LZ4 decompression error: %s' % LZ4F_getErrorName(err))
 
     try:
 
-        # determine uncompressed size
-        if source_size < sizeof(uint32_t):
-            raise ValueError('bad input data')
-        dest_size = load_le32(<uint8_t*>source_ptr)
-        if dest_size <= 0:
-            raise RuntimeError('LZ4 decompression error: invalid input data')
-        source_start = source_ptr + sizeof(uint32_t)
-        source_size -= sizeof(uint32_t)
+        # get frame info (consumes the header bytes)
+        header_size = source_size
+        memset(&frame_info, 0, sizeof(LZ4F_frameInfo_t))
+        with nogil:
+            err = LZ4F_getFrameInfo(dctx, &frame_info, source_ptr, &header_size)
+        if LZ4F_isError(err):
+            raise RuntimeError('LZ4 decompression error: %s' % LZ4F_getErrorName(err))
+
+        # determine destination size from frame header
+        dest_size = <size_t>frame_info.contentSize
 
         # setup destination buffer
         if dest is None:
-            # allocate memory
-            dest_1d = dest = PyBytes_FromStringAndSize(NULL, dest_size)
+            if dest_size == 0:
+                # content size not stored in frame header; use conservative upper bound
+                dest_size = source_size * 255
+                if dest_size == 0:
+                    dest_size = 1
+            result = PyBytes_FromStringAndSize(NULL, dest_size)
+            dest_ptr = <uint8_t*>PyBytes_AS_STRING(result)
         else:
+            result = None
             dest_1d = ensure_contiguous_ndarray(dest)
+            dest_mv = memoryview(dest_1d)
+            dest_pb = PyMemoryView_GET_BUFFER(dest_mv)
+            dest_ptr = <uint8_t*>dest_pb.buf
+            dest_size = dest_pb.len
 
-        # obtain dest memoryview
-        dest_mv = memoryview(dest_1d)
-        dest_pb = PyMemoryView_GET_BUFFER(dest_mv)
-        dest_ptr = <char*>dest_pb.buf
-        dest_nbytes = dest_pb.len
+        # decompress starting after the frame header
+        src_pos = header_size
+        dst_pos = 0
 
-        if dest_nbytes < dest_size:
-            raise ValueError('destination buffer too small; expected at least %s, '
-                             'got %s' % (dest_size, dest_nbytes))
-
-        # perform decompression
-        with nogil:
-            decompressed_size = LZ4_decompress_safe(source_start, dest_ptr, source_size, dest_size)
+        while src_pos < source_size:
+            src_remaining = source_size - src_pos
+            dst_written = dest_size - dst_pos
+            with nogil:
+                err = LZ4F_decompress(dctx, dest_ptr + dst_pos, &dst_written,
+                                       source_ptr + src_pos, &src_remaining, NULL)
+            if LZ4F_isError(err):
+                raise RuntimeError('LZ4 decompression error: %s' % LZ4F_getErrorName(err))
+            src_pos += src_remaining
+            dst_pos += dst_written
+            if err == 0:
+                break  # frame complete
 
     finally:
-        pass
+        LZ4F_freeDecompressionContext(dctx)
 
-    # check decompression was successful
-    if decompressed_size <= 0:
-        raise RuntimeError('LZ4 decompression error: %s' % decompressed_size)
-    elif decompressed_size != dest_size:
-        raise RuntimeError('LZ4 decompression error: expected to decompress %s, got %s' %
-                           (dest_size, decompressed_size))
+    if result is not None:
+        PyBytes_RESIZE(result, dst_pos)
+        return result
 
     return dest
 

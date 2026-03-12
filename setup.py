@@ -181,13 +181,11 @@ def lz4_extension():
     info('setting up LZ4 extension')
 
     extra_compile_args = base_compile_args.copy()
-    define_macros = []
 
-    # setup sources - use LZ4 bundled in blosc
-    lz4_sources = glob('c-blosc/internal-complibs/lz4*/*.c')
-    include_dirs = [d for d in glob('c-blosc/internal-complibs/lz4*') if os.path.isdir(d)]
-    include_dirs += ['numcodecs']
-    # define_macros += [('CYTHON_TRACE', '1')]
+    # Use system LZ4 library (requires lz4frame support for standard frame format)
+    include_dirs = [os.path.join(sys.prefix, 'include'), 'numcodecs']
+    library_dirs = [os.path.join(sys.prefix, 'lib')]
+    # define_macros = [('CYTHON_TRACE', '1')]
 
     sources = ['numcodecs/lz4.pyx']
 
@@ -195,9 +193,10 @@ def lz4_extension():
     return [
         Extension(
             'numcodecs.lz4',
-            sources=sources + lz4_sources,
+            sources=sources,
             include_dirs=include_dirs,
-            define_macros=define_macros,
+            libraries=['lz4'],
+            library_dirs=library_dirs,
             extra_compile_args=extra_compile_args,
         ),
     ]
